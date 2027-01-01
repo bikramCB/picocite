@@ -306,13 +306,25 @@ def _client():
         return _CLIENT
 
 
+def _clean_env(value: str) -> str:
+    """Docker --env-file keeps surrounding quotes. Langfuse then builds a bad URL."""
+    text = (value or "").strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'":
+        text = text[1:-1].strip()
+    return text
+
+
 def _secret_key() -> str:
-    return (os.getenv("LANGFUSE_SECRET_KEY") or "").strip()
+    return _clean_env(os.getenv("LANGFUSE_SECRET_KEY") or "")
 
 
 def _public_key() -> str:
-    return (os.getenv("LANGFUSE_PUBLIC_KEY") or os.getenv("LANGFUSE_PROJECT_ID") or "").strip()
+    return _clean_env(os.getenv("LANGFUSE_PUBLIC_KEY") or os.getenv("LANGFUSE_PROJECT_ID") or "")
 
 
 def _host() -> str:
-    return (os.getenv("LANGFUSE_HOST") or os.getenv("LANGFUSE_BASE_URL") or "").strip()
+    host = _clean_env(os.getenv("LANGFUSE_HOST") or os.getenv("LANGFUSE_BASE_URL") or "")
+    if host and not host.startswith(("http://", "https://")):
+        print(f"WARNING: Langfuse host is not an http URL ({host[:40]}).")
+        return ""
+    return host.rstrip("/")

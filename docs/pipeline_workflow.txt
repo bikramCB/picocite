@@ -57,9 +57,9 @@ The variables that change behavior, with the value the code uses when the variab
     STATELESS_MODE                             true
     TRACE_DIR                                  data/traces under the repo
     TRACE_DATABASE_URL                         empty, then Postgres is skipped
-    LANGFUSE_PUBLIC_KEY                        empty, then Langfuse is skipped
-    LANGFUSE_SECRET_KEY                        empty, then Langfuse is skipped
-    LANGFUSE_BASE_URL                          https://cloud.langfuse.com
+    LANGFUSE_PUBLIC_KEY                        project id from the Langfuse API key dialog. Empty skips Langfuse. No surrounding quotes.
+    LANGFUSE_SECRET_KEY                        empty, then Langfuse is skipped. No surrounding quotes.
+    LANGFUSE_BASE_URL                          https://cloud.langfuse.com. No surrounding quotes. Docker --env-file keeps quote characters.
     EVAL_LIVE_JUDGE                            true
     VERTEX_INPUT_USD_PER_MILLION               1.50
     VERTEX_OUTPUT_USD_PER_MILLION              9.00

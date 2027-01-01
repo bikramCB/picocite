@@ -418,6 +418,19 @@ def test_chat_graph_records_a_refusal_without_langgraph(tmp_path, monkeypatch):
         assert trace.langfuse == "off"
 
 
+def test_langfuse_env_strips_docker_quotes(monkeypatch):
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", '"cmxolcyvw05azad0kalmusue3"')
+    monkeypatch.setenv("LANGFUSE_SECRET_KEY", '"sk-lf-test"')
+    monkeypatch.setenv("LANGFUSE_BASE_URL", '"https://cloud.langfuse.com"')
+    import langfuse_export
+
+    langfuse_export._CLIENT = None
+    assert langfuse_export.enabled() is True
+    assert langfuse_export._public_key() == "cmxolcyvw05azad0kalmusue3"
+    assert langfuse_export._secret_key() == "sk-lf-test"
+    assert langfuse_export._host() == "https://cloud.langfuse.com"
+
+
 def test_langfuse_export_nests_retrieval_and_keeps_the_chat_text(tmp_path, monkeypatch):
     monkeypatch.setenv("TRACE_DIR", str(tmp_path))
     monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-test")
