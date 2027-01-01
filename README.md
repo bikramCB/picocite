@@ -21,7 +21,8 @@ The step-by-step pipeline (parser, embeddings, guardrails, retrieval, and every 
 - A running Weaviate 1.27 server. The Python client must be at least 4.18 and below 4.25. Client 4.25 refuses server 1.27.
 - Google Cloud Application Default Credentials and `VERTEX_PROJECT` or `GOOGLE_CLOUD_PROJECT`. There is no Gemini API key string. Chat and figure calls use `gemini-3.5-flash` on the global endpoint. Embeddings use `us-central1`.
 - Optional: Redis (`REDIS_URL`) for session history. Without it, history is a JSON file.
-- Optional: Postgres (`TRACE_DATABASE_URL`) for the queryable copy of traces and ingest records. The JSON files are written either way.
+- Optional: Postgres (`TRACE_DATABASE_URL`) for chat logs, chat metrics, and ingest records. The JSON files are written either way.
+- Optional: Langfuse (`LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_BASE_URL`) for nested chat traces, monitoring, and evaluation scores.
 
 ```bash
 pip install -r requirements.txt
@@ -55,6 +56,9 @@ Put settings in `chatwithpdf/.env` or `chatwithpdf/src/.env`. The names and defa
 | `WEAVIATE_API_KEY` | Sent when the server requires a key. Leave empty for an open local server |
 | `TRACE_DATABASE_URL` | Postgres URL. Empty means JSON files only |
 | `REDIS_URL` | Shared session history. Empty means a file under `chatwithpdf/state_store` |
+| `LANGFUSE_PUBLIC_KEY` | Langfuse project public key. Empty means Langfuse is skipped |
+| `LANGFUSE_SECRET_KEY` | Langfuse secret key |
+| `LANGFUSE_BASE_URL` | Langfuse host. Default `https://cloud.langfuse.com` |
 
 Upload a PDF in the sidebar. The sidebar user id is a label stored in the page address, not a login. The first request parses and indexes the file on that same request, so a long paper can hold the call for minutes. A later open of the same bytes reuses the Weaviate collection, which is named from the SHA256 of the file.
 
@@ -91,14 +95,17 @@ A push to `main` rebuilds the `rag-app` container on the self-hosted runner and 
 
 JSON traces still land on the `rag-traces` volume (`/data/traces` inside the container). Postgres is the copy you query. If Postgres is down, the PDF still indexes and the chat still answers. The JSON file is the record.
 
-### One Postgres database, two tables
+### One Postgres database, three tables
 
-`rag-postgres` is one Postgres 16 container. The database name is `rag_obs`. User is `rag`. It holds both of the queryable records:
+`rag-postgres` is one Postgres 16 container. The database name is `rag_obs`. User is `rag`. It holds the queryable records:
 
 | Table | What it stores |
 | --- | --- |
-| `chat_turns` | One row per answer: question, route, answer cost, vote, judge scores, rerank score |
+| `chat_logs` | One row per answer: question, rewritten question, answer text, retrieved chunk text, citations |
+| `chat_turns` | Local metric copy: route, latency, tokens, cost, vote, judge scores, rerank score |
 | `pdf_ingests` | One row per PDF open: content hash, parser, per-step latency, Gemini cost, embedding cost |
+
+Chat monitoring and evaluation are shown in Langfuse. `chat_logs` is the durable text copy on this VM.
 
 Parse latency and cost are not inside Weaviate. Weaviate stores the chunk text and the vectors. The timers and the dollar amounts for that parse are the `pdf_ingests` row, keyed by the same SHA256 Weaviate uses as the collection identity.
 
@@ -108,12 +115,12 @@ The session id is the caption above the conversation. This prints that conversat
 
 ```bash
 docker exec rag-app python /app/eval/show_traces.py --session 926bb7dfec274f60b7fced7857a3aa11
-docker exec rag-app python /app/eval/show_langsmith.py --session 926bb7dfec274f60b7fced7857a3aa11
+docker exec rag-app python /app/eval/show_graph.py --session 926bb7dfec274f60b7fced7857a3aa11
 ```
 
-`show_traces.py` prints the answer, the step times, and `precision@8`, `recall@8`, and `context_relevance`. `show_langsmith.py` prints the same scores plus the LangGraph nodes for that question (`refuse`, `route`, `answer`). Both read the JSON file on this VM.
+`show_traces.py` prints the answer, the step times, and `precision@8`, `recall@8`, and `context_relevance`. `show_graph.py` prints the same scores plus the LangGraph nodes for that question (`refuse`, `route`, `answer`). Both read the JSON file on this VM.
 
-Set `LANGFUSE_SECRET_KEY`, `LANGFUSE_PUBLIC_KEY` (the Langfuse project id), and `LANGFUSE_BASE_URL` in the container env. Each new answer is copied to Langfuse with the same user id, session id, and day. In the Langfuse UI, open Users and choose that user id, or open Sessions and choose the session id from the chat caption. The SSH printers do not call Langfuse. Without the keys, `langfuse=off` and the local file is the only copy.
+Set `LANGFUSE_SECRET_KEY`, `LANGFUSE_PUBLIC_KEY`, and `LANGFUSE_BASE_URL` in the container env. After each answer, a background thread sends a nested Langfuse trace: the question, the retrieved chunks, and the answer text, with the same user id, session id, and day. The Langfuse SDK buffers those observations and flushes them asynchronously. It does not write each nested span to Langfuse at the moment the span is created. In the Langfuse UI, open Users and choose that user id, or open Sessions and choose the session id from the chat caption. Scores for faithfulness, answer relevancy, context relevance, Precision@K, and Recall@K are attached to that same trace. Recall@K needs labeled `reference_pages`. A live question without those labels still gets a judged Precision@K. The SSH printers do not call Langfuse. Without the keys, `langfuse=off` and the local file is the only copy.
 
 A day that already happened is still only in the JSON files until you copy it:
 
@@ -131,7 +138,13 @@ Replace the id to read another conversation. `--user`, `--pdf`, and `--limit` ar
 docker exec rag-app python -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:5000/sessions/SESSION_ID').read().decode())"
 ```
 
-Recent answers in Postgres:
+Recent chat logs in Postgres:
+
+```bash
+docker exec rag-postgres psql -U rag -d rag_obs -c "select updated_at, user_id, session_id, left(query,80) as query, left(answer,80) as answer, route from chat_logs order by updated_at desc limit 30;"
+```
+
+Local metric rows:
 
 ```bash
 docker exec rag-postgres psql -U rag -d rag_obs -c "select updated_at, user_id, session_day, session_id, left(query,80) as query, route, vote, round(wall_ms) as wall_ms, cost_usd, faithfulness, answer_relevancy, context_relevance, top_rerank_score from chat_turns order by updated_at desc limit 30;"
@@ -229,7 +242,7 @@ for o in json.load(sys.stdin).get('objects', []):
 "
 ```
 
-Delete one collection and every chunk in it. The next open of that file parses and embeds it again. This does not delete the `pdf_ingests` or `chat_turns` rows.
+Delete one collection and every chunk in it. The next open of that file parses and embeds it again. This does not delete the `pdf_ingests`, `chat_turns`, or `chat_logs` rows.
 
 ```bash
 COL="Pdf3db52f02f29acd3b6b7335ef2dffc8c813574e376b5867937a23101f15cd043d"

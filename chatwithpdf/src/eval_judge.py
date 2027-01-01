@@ -1,9 +1,11 @@
 """Score one saved trace with Ragas.
 
 Faithfulness, answer relevancy, and reference-free context precision run on
-a live failure. Context recall and reference context precision run only when
-the trace carries a written reference answer. Precision@K and Recall@K are
-page-level scores from reference_pages and are written next to context_relevance.
+a retrieval answer, a live failure, or a thumbs-down. Context recall and
+reference context precision run only when the trace carries a written
+reference answer. Precision@K and Recall@K are page-level scores from
+reference_pages. A live question without those labels gets a judged
+Precision@K. Scores are written onto the trace and sent to Langfuse.
 
 Ragas is imported inside the scoring call. The chat server still starts when
 the package is not installed; the trace is marked skipped.
@@ -24,6 +26,10 @@ def score_trace(trace_id: str, reason: str, reference: str = "") -> dict:
         record = update_trace(trace_id, reference_answer=reference)
     names = metric_names(bool(record.get("used_retrieval")), bool(reference), reason)
     labeled = _labeled_rank_scores(record)
+    if not labeled and record.get("used_retrieval"):
+        live_precision = _live_precision_at_k(record)
+        if live_precision is not None:
+            labeled = {"precision_at_k": live_precision}
     update_trace(trace_id, judge={"status": "running", "reason": reason, "scores": dict(labeled), "error": ""})
     billing = _billing_trace.set(trace_id)
     try:
@@ -73,6 +79,44 @@ def _labeled_rank_scores(record: dict) -> dict:
         "precision_at_k": ranked["precision_at_k"],
         "recall_at_k": ranked["recall_at_k"],
     }
+
+
+def _live_precision_at_k(record: dict):
+    """Share of the top K retrieved chunks a judge marks relevant to the question.
+
+    Live chat has no labeled pages, so Recall@K stays empty. Precision@K here
+    is the judged relevant share of the kept chunks, divided by K.
+    """
+    from observability import retrieval_k
+
+    cutoff = retrieval_k()
+    rows = list(record.get("retrieved") or record.get("context") or [])[:cutoff]
+    if not rows:
+        return None
+    question = record.get("rewritten") or record.get("query") or ""
+    numbered = "\n\n".join(
+        f"[{index}] {(row.get('text') or '')[:1200]}"
+        for index, row in enumerate(rows)
+    )
+    try:
+        from langchain.schema import HumanMessage
+        llm = _judge_llm()
+        prompt = (
+            "You grade retrieval. For each numbered chunk, reply with 1 if the chunk "
+            "helps answer the question and 0 if it does not. Reply with one line of "
+            "comma-separated 0 or 1 values and no other text.\n\n"
+            f"Question: {question}\n\nChunks:\n{numbered}"
+        )
+        response = llm.invoke([HumanMessage(content=prompt)])
+        text = getattr(response, "content", "") or str(response)
+        marks = [int(item) for item in re.findall(r"[01]", text)]
+        if not marks:
+            return None
+        relevant = sum(1 for item in marks[:cutoff] if item == 1)
+        return round(relevant / cutoff, 4)
+    except Exception as exc:
+        print(f"WARNING: live Precision@K was not scored ({exc}).")
+        return None
 
 
 def _score_record(record: dict, names: list[str], reference: str, reason: str) -> dict:

@@ -46,6 +46,18 @@ class Doc:
         self.metadata = metadata or {}
 
 
+@pytest.fixture(autouse=True)
+def _keep_unit_tests_off_langfuse(monkeypatch):
+    monkeypatch.delenv("LANGFUSE_PUBLIC_KEY", raising=False)
+    monkeypatch.delenv("LANGFUSE_SECRET_KEY", raising=False)
+    monkeypatch.delenv("LANGFUSE_PROJECT_ID", raising=False)
+    try:
+        import langfuse_export
+        langfuse_export._CLIENT = None
+    except ImportError:
+        pass
+
+
 def test_vertex_payload_keeps_the_question_in_the_user_turn():
     from vertex_payload import apply_repair, expansion_keeps_question, repair_chat_payload, thinking_extra
     import httpx
@@ -100,8 +112,8 @@ def test_metric_split_matches_the_live_and_offline_plan():
         "context_recall",
     ]
     assert "context_recall" not in metric_names(True, False)
-    assert metric_names(True, False, "retrieval") == ["context_relevance"]
-    assert metric_names(False, False, "retrieval") == []
+    assert metric_names(True, False, "retrieval") == ["faithfulness", "answer_relevancy", "context_relevance"]
+    assert metric_names(False, False, "retrieval") == ["faithfulness", "answer_relevancy"]
 
 
 def test_missing_number_is_the_only_live_judge_trigger(monkeypatch):
@@ -391,8 +403,6 @@ def test_reference_pages_are_stored_on_the_trace(tmp_path, monkeypatch):
 
 def test_chat_graph_records_a_refusal_without_langgraph(tmp_path, monkeypatch):
     monkeypatch.setenv("TRACE_DIR", str(tmp_path))
-    monkeypatch.delenv("LANGSMITH_API_KEY", raising=False)
-    monkeypatch.delenv("LANGCHAIN_API_KEY", raising=False)
     import rag_graph
 
     monkeypatch.setattr(rag_graph, "_compile", lambda _bot: None)
@@ -406,22 +416,49 @@ def test_chat_graph_records_a_refusal_without_langgraph(tmp_path, monkeypatch):
         assert [node["node"] for node in trace.graph] == ["refuse"]
         assert trace.graph_runtime == "sequential"
         assert trace.langfuse == "off"
-        assert os.environ.get("LANGCHAIN_TRACING_V2") == "false"
 
 
-def test_langfuse_batch_carries_the_rerank_span_and_page_scores(tmp_path, monkeypatch):
+def test_langfuse_export_nests_retrieval_and_keeps_the_chat_text(tmp_path, monkeypatch):
     monkeypatch.setenv("TRACE_DIR", str(tmp_path))
     monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-test")
     monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-test")
     import langfuse_export
-    sent = []
-    monkeypatch.setattr(langfuse_export, "_send_later", lambda spans, scores: sent.append((spans, scores)))
+
+    written = []
+
+    class FakeObservation:
+        def __init__(self, kwargs):
+            self.kwargs = kwargs
+
+        def __enter__(self):
+            written.append(self.kwargs)
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def update(self, **kwargs):
+            written.append({"update": kwargs})
+
+    class FakeClient:
+        def start_as_current_observation(self, **kwargs):
+            return FakeObservation(kwargs)
+
+        def create_score(self, **kwargs):
+            written.append({"score": kwargs})
+
+        def flush(self):
+            written.append({"flush": True})
+
+    monkeypatch.setattr(langfuse_export, "_client", lambda: FakeClient())
+    monkeypatch.setattr(langfuse_export, "export_chat", lambda session, payload: langfuse_export._export_payload(payload, True))
 
     session = TraceSession("who enrolled")
     session.user_id = "bikimj03"
     session.session_id = "session-1"
     session.pdf_url = "/app/src/uploads/e012009.full.pdf"
     session.reference_pages = [1, 4]
+    session.answer = "Adults aged 18 to 65."
     session.retrieved = [
         {"rank": 0, "page": 1, "section": "Abstract", "doc_role": "main", "rerank_score": 8.5, "text": "12.6%"},
         {"rank": 1, "page": 2, "section": "Introduction", "doc_role": "main", "rerank_score": None, "text": "opening"},
@@ -430,27 +467,26 @@ def test_langfuse_batch_carries_the_rerank_span_and_page_scores(tmp_path, monkey
         "name": "rerank",
         "latency_ms": 35228.4,
         "started_at": "2026-12-15T06:00:00+00:00",
-        "output": observability._span_chunks(session.retrieved),
     })
     save_trace(session)
 
     assert session.langfuse == "on"
-    assert sent
-    spans, scores = sent[0]
-    otel_spans = spans["resourceSpans"][0]["scopeSpans"][0]["spans"]
-    root = next(span for span in otel_spans if span["name"] == "medical-rag-chat")
-    assert root["traceId"] == session.id
-    values = {item["key"]: item["value"].get("stringValue") for item in root["attributes"]}
-    assert values["langfuse.user.id"] == "bikimj03"
-    assert values["langfuse.session.id"] == "session-1"
-    assert values["langfuse.trace.metadata.pdf"].endswith("e012009.full.pdf")
-    rerank = next(span for span in otel_spans if span["name"] == "rerank")
-    rerank_values = {item["key"]: item["value"].get("stringValue") for item in rerank["attributes"]}
-    chunks = json.loads(rerank_values["langfuse.observation.output"])
-    assert chunks[0]["page"] == 1
-    assert chunks[0]["section"] == "Abstract"
-    assert chunks[0]["doc_role"] == "main"
-    assert {item["name"] for item in scores} == {"precision_at_k", "recall_at_k"}
+    root = next(item for item in written if item.get("name") == "medical-rag-chat")
+    assert root["trace_context"]["trace_id"] == session.id
+    assert root["input"] == "who enrolled"
+    rerank = next(item for item in written if item.get("name") == "rerank")
+    assert rerank["as_type"] == "retriever"
+    assert rerank["output"][0]["page"] == 1
+    assert rerank["output"][0]["text"] == "12.6%"
+    scores = {item["score"]["name"] for item in written if "score" in item}
+    assert scores == {"precision_at_k", "recall_at_k"}
+    assert any(item.get("flush") for item in written)
+
+
+def test_chat_log_upsert_is_skipped_without_a_database(monkeypatch):
+    monkeypatch.delenv("TRACE_DATABASE_URL", raising=False)
+    from trace_db import upsert_chat_log
+    upsert_chat_log({"trace_id": "a" * 32, "query": "who enrolled", "answer": "Adults."})
 
 
 def test_langgraph_compiles_the_three_nodes():

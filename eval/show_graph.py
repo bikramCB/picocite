@@ -3,11 +3,11 @@
 Same filters as show_traces.py. This reads the JSON file on the VM. It does
 not call Langfuse and it does not print an API key.
 
-    python eval/show_langsmith.py --session SESSION_ID
+    python eval/show_graph.py --session SESSION_ID
 
 On rag-app:
 
-    docker exec rag-app python /app/eval/show_langsmith.py --limit 20
+    docker exec rag-app python /app/eval/show_graph.py --limit 20
 
 langfuse=on means that run was also sent to Langfuse. langfuse=off means
 only this file has the run.
