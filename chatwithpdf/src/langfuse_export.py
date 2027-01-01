@@ -1,32 +1,32 @@
-"""Copy one finished chat trace to Langfuse.
+"""Send one finished chat to Langfuse with the official SDK.
 
-The JSON file and Postgres row stay the record show_traces.py prints.
-Langfuse receives the same id, user, session, day, step timings, retrieved
-chunks, vote, and judge scores. Langfuse Cloud accepts this on the
-OpenTelemetry endpoint. No keys means nothing is sent.
+The SDK does not write each nested observation to Langfuse as it is created.
+It buffers observations in this process and a background thread flushes them.
+This module builds the nested trace after the answer is ready, then flushes
+on a daemon thread so the chat response does not wait. No keys means nothing
+is sent. A Langfuse outage does not change the answer.
 """
-import base64
-import json
 import os
 import threading
-import uuid
-import urllib.error
-import urllib.request
-from datetime import datetime, timedelta, timezone
 
 _STEP_TYPES = {
     "embed": "embedding",
     "hybrid_search": "retriever",
     "rerank": "retriever",
+    "retrieved": "retriever",
     "guardrail": "guardrail",
     "generate": "generation",
     "route": "span",
     "rewrite": "span",
+    "refuse": "guardrail",
 }
+
+_CLIENT = None
+_CLIENT_LOCK = threading.Lock()
 
 
 def enabled() -> bool:
-    return bool(_secret_key() and _project_id())
+    return bool(_secret_key() and _public_key())
 
 
 def mark(session) -> None:
@@ -38,15 +38,15 @@ def mark(session) -> None:
 
 
 def export_chat(session, payload: dict) -> None:
-    """Send the finished question. A Langfuse outage does not change the answer."""
-    if not enabled() or session is None or not isinstance(payload, dict):
+    """Queue the finished question. A Langfuse outage does not change the answer."""
+    if not enabled() or not isinstance(payload, dict) or not payload.get("trace_id"):
         return
-    try:
-        spans, scores = _from_session(session, payload)
-    except Exception as exc:
-        print(f"WARNING: Langfuse trace was not built ({exc}).")
-        return
-    _send_later(spans, scores)
+    threading.Thread(
+        target=_export_payload,
+        args=(payload, True),
+        daemon=True,
+        name="langfuse-chat",
+    ).start()
 
 
 def export_saved(payload: dict, wait: bool = True) -> str:
@@ -55,13 +55,9 @@ def export_saved(payload: dict, wait: bool = True) -> str:
         return "Langfuse keys are not set"
     if not isinstance(payload, dict) or not payload.get("trace_id"):
         return "trace has no id"
-    try:
-        spans, scores = _from_saved(payload)
-    except Exception as exc:
-        return f"trace was not built ({exc})"
     if wait:
-        return _deliver(spans, scores)
-    _send_later(spans, scores)
+        return _export_payload(payload, True)
+    export_chat(None, payload)
     return ""
 
 
@@ -72,10 +68,12 @@ def export_score(trace_id: str, name: str, value, comment: str = "") -> None:
         number = float(value)
     except (TypeError, ValueError):
         return
-    score = {"traceId": trace_id, "name": name, "value": number, "dataType": "NUMERIC"}
-    if comment:
-        score["comment"] = comment[:500]
-    _send_later([], [score])
+    threading.Thread(
+        target=_send_score,
+        args=(trace_id, name, number, comment),
+        daemon=True,
+        name="langfuse-score",
+    ).start()
 
 
 def export_scores(trace_id: str, scores: dict) -> None:
@@ -85,150 +83,142 @@ def export_scores(trace_id: str, scores: dict) -> None:
         export_score(trace_id, name, value)
 
 
-def _from_session(session, payload: dict):
-    trace_id = payload.get("trace_id") or getattr(session, "id", "")
-    started = datetime.now(timezone.utc) - timedelta(milliseconds=float(payload.get("wall_ms") or 0))
-    steps = []
-    cursor = started
-    for item in list(getattr(session, "span_log", None) or []):
-        name = item.get("name") or ""
-        if not name:
-            continue
-        latency = float(item.get("latency_ms") or 0)
-        span_start = _parse_time(item.get("started_at")) or cursor
-        span_end = span_start + timedelta(milliseconds=latency)
-        steps.append({
-            "name": name,
-            "start": span_start,
-            "end": span_end,
-            "latency_ms": round(latency, 1),
-            "output": item.get("output"),
-        })
-        cursor = span_end
-    return _package(trace_id, payload, started, cursor, steps)
+def _export_payload(payload: dict, flush: bool) -> str:
+    try:
+        client = _client()
+        if client is None:
+            return "Langfuse SDK is not installed"
+        _write_trace(client, payload)
+        _write_payload_scores(client, payload)
+        if flush:
+            client.flush()
+        return ""
+    except Exception as exc:
+        message = str(exc)[:240]
+        print(f"WARNING: Langfuse did not accept the trace ({message}).")
+        return message
 
 
-def _from_saved(payload: dict):
+def _propagate_attributes(**kwargs):
+    try:
+        from langfuse import propagate_attributes
+        return propagate_attributes(**kwargs)
+    except Exception:
+        from contextlib import nullcontext
+        return nullcontext()
+
+
+def _write_trace(client, payload: dict) -> None:
     trace_id = payload["trace_id"]
-    wall = float(payload.get("wall_ms") or 0)
-    ended = _ended_at(payload)
-    started = ended - timedelta(milliseconds=wall)
+    query = payload.get("query") or ""
+    answer = payload.get("answer") or ""
+    chunks = _chunk_output(payload.get("retrieved") or payload.get("context") or [])
+    metadata = _metadata(payload)
+    user_id = payload.get("user_id") or None
+    session_id = payload.get("session_id") or None
+    tags = ["medical-rag"]
+    day = payload.get("session_day") or ""
+    if day:
+        tags.append(f"day:{day}")
+    steps = _steps(payload)
+
+    with client.start_as_current_observation(
+        as_type="span",
+        name="medical-rag-chat",
+        trace_context={"trace_id": trace_id},
+        input=query,
+        metadata=metadata,
+    ) as root:
+        with _propagate_attributes(
+            user_id=user_id,
+            session_id=session_id,
+            metadata=metadata,
+            tags=tags,
+        ):
+            for step in steps:
+                name = step["name"]
+                observation_type = _STEP_TYPES.get(name, "span")
+                kwargs = {
+                    "as_type": observation_type,
+                    "name": name,
+                    "metadata": {"latency_ms": step.get("latency_ms")},
+                }
+                if name in {"hybrid_search", "rerank", "retrieved"}:
+                    kwargs["input"] = payload.get("rewritten") or query
+                    kwargs["output"] = chunks
+                elif name == "generate":
+                    kwargs["input"] = payload.get("rewritten") or query
+                    kwargs["output"] = answer
+                    kwargs["model"] = os.getenv("VERTEX_CHAT_MODEL") or "gemini-3.5-flash"
+                with client.start_as_current_observation(**kwargs) as observation:
+                    if name == "generate":
+                        update = {
+                            "usage_details": {
+                                "input": int(payload.get("prompt_tokens") or 0),
+                                "output": int(payload.get("completion_tokens") or 0),
+                            }
+                        }
+                        if payload.get("cost_usd") is not None:
+                            update["cost_details"] = {"total": payload.get("cost_usd")}
+                        observation.update(**update)
+            if chunks and not any(step["name"] in {"rerank", "retrieved", "hybrid_search"} for step in steps):
+                with client.start_as_current_observation(
+                    as_type="retriever",
+                    name="retrieved",
+                    input=payload.get("rewritten") or query,
+                    output=chunks,
+                ):
+                    pass
+        root.update(output=answer)
+
+
+def _write_payload_scores(client, payload: dict) -> None:
+    trace_id = payload.get("trace_id") or ""
+    for score in _scores(payload):
+        client.create_score(
+            name=score["name"],
+            value=score["value"],
+            trace_id=trace_id,
+            data_type="NUMERIC",
+            comment=score.get("comment"),
+        )
+
+
+def _send_score(trace_id: str, name: str, value: float, comment: str) -> None:
+    try:
+        client = _client()
+        if client is None:
+            return
+        client.create_score(
+            name=name,
+            value=value,
+            trace_id=trace_id,
+            data_type="NUMERIC",
+            comment=(comment or None),
+        )
+        client.flush()
+    except Exception as exc:
+        print(f"WARNING: Langfuse score was not sent ({exc}).")
+
+
+def _steps(payload: dict) -> list:
+    logged = payload.get("span_log") if isinstance(payload.get("span_log"), list) else []
+    if logged:
+        steps = []
+        for item in logged:
+            name = (item or {}).get("name") or ""
+            if name:
+                steps.append({
+                    "name": name,
+                    "latency_ms": item.get("latency_ms"),
+                })
+        if steps:
+            return steps
     stages = payload.get("stages_ms") if isinstance(payload.get("stages_ms"), dict) else {}
     order = ["route", "rewrite", "embed", "hybrid_search", "rerank", "generate", "guardrail"]
     names = [name for name in order if name in stages]
     names.extend(name for name in stages if name not in names)
-    chunks = _chunk_output(payload.get("retrieved") or payload.get("context") or [])
-    cursor = started
-    steps = []
-    for name in names:
-        latency = float(stages.get(name) or 0)
-        span_end = cursor + timedelta(milliseconds=latency)
-        steps.append({
-            "name": name,
-            "start": cursor,
-            "end": span_end,
-            "latency_ms": round(latency, 1),
-            "output": chunks if name == "rerank" and chunks else None,
-        })
-        cursor = span_end
-    if chunks and "rerank" not in stages:
-        steps.append({
-            "name": "retrieved",
-            "start": cursor,
-            "end": cursor,
-            "latency_ms": 0,
-            "output": chunks,
-        })
-    return _package(trace_id, payload, started, cursor if steps else ended, steps)
-
-
-def _package(trace_id, payload, started, ended, steps):
-    root_id = uuid.uuid4().hex[:16]
-    spans = [_span(
-        trace_id,
-        root_id,
-        "",
-        "medical-rag-chat",
-        started,
-        ended,
-        payload,
-        observation_type="chain",
-        observation_input=payload.get("query") or "",
-        observation_output=payload.get("answer") or "",
-    )]
-    for step in steps:
-        spans.append(_span(
-            trace_id,
-            uuid.uuid4().hex[:16],
-            root_id,
-            step["name"],
-            step["start"],
-            step["end"],
-            payload,
-            observation_type=_STEP_TYPES.get(step["name"], "span"),
-            observation_output=step.get("output"),
-            latency_ms=step.get("latency_ms"),
-        ))
-    return _otlp(spans), _scores(trace_id, payload)
-
-
-def _span(trace_id, span_id, parent_id, name, start, end, payload, observation_type, observation_input=None, observation_output=None, latency_ms=None):
-    if end < start:
-        end = start
-    attributes = [
-        _string("langfuse.trace.name", "medical-rag-chat"),
-        _string("langfuse.observation.type", observation_type),
-        _tags(_trace_tags(payload)),
-    ]
-    user_id = payload.get("user_id") or ""
-    session_id = payload.get("session_id") or ""
-    if user_id:
-        attributes.append(_string("langfuse.user.id", user_id))
-    if session_id:
-        attributes.append(_string("langfuse.session.id", session_id))
-    for key, value in _metadata(payload).items():
-        if value is None or value == "":
-            continue
-        attributes.append(_string(f"langfuse.trace.metadata.{key}", value))
-    if latency_ms is not None:
-        attributes.append(_string("langfuse.observation.metadata.latency_ms", latency_ms))
-    if observation_input is not None:
-        attributes.append(_string("langfuse.observation.input", observation_input))
-    if observation_output is not None:
-        rendered = observation_output
-        if not isinstance(rendered, str):
-            rendered = json.dumps(rendered, default=str)
-        attributes.append(_string("langfuse.observation.output", rendered))
-    if name == "generate":
-        usage = {
-            "input": int(payload.get("prompt_tokens") or 0),
-            "output": int(payload.get("completion_tokens") or 0),
-        }
-        usage["total"] = usage["input"] + usage["output"]
-        attributes.append(_string("langfuse.observation.usage_details", json.dumps(usage)))
-        if payload.get("cost_usd") is not None:
-            attributes.append(_string("langfuse.observation.cost_details", json.dumps({"total": payload.get("cost_usd")})))
-    body = {
-        "traceId": trace_id,
-        "spanId": span_id,
-        "name": name,
-        "kind": 1,
-        "startTimeUnixNano": _nano(start),
-        "endTimeUnixNano": _nano(end),
-        "attributes": [item for item in attributes if item],
-    }
-    if parent_id:
-        body["parentSpanId"] = parent_id
-    return body
-
-
-def _otlp(spans: list) -> dict:
-    return {
-        "resourceSpans": [{
-            "resource": {"attributes": [_string("service.name", "medical-rag")]},
-            "scopeSpans": [{"scope": {"name": "medical-rag"}, "spans": spans}],
-        }]
-    }
+    return [{"name": name, "latency_ms": stages.get(name)} for name in names]
 
 
 def _metadata(payload: dict) -> dict:
@@ -243,15 +233,16 @@ def _metadata(payload: dict) -> dict:
         "completion_tokens": payload.get("completion_tokens") or 0,
         "top_rerank_score": payload.get("top_rerank_score"),
         "graph_runtime": payload.get("graph_runtime") or "",
+        "wall_ms": payload.get("wall_ms"),
     }
     ranked = payload.get("retrieval_at_k") if isinstance(payload.get("retrieval_at_k"), dict) else {}
     if ranked.get("precision_at_k") is not None:
         metadata["precision_at_k"] = ranked.get("precision_at_k")
         metadata["recall_at_k"] = ranked.get("recall_at_k")
-    return metadata
+    return {key: value for key, value in metadata.items() if value not in (None, "")}
 
 
-def _scores(trace_id: str, payload: dict) -> list:
+def _scores(payload: dict) -> list:
     ranked = payload.get("retrieval_at_k") if isinstance(payload.get("retrieval_at_k"), dict) else {}
     judge = payload.get("judge") if isinstance(payload.get("judge"), dict) else {}
     scores = dict(judge.get("scores") or {})
@@ -268,7 +259,7 @@ def _scores(trace_id: str, payload: dict) -> list:
             number = float(value)
         except (TypeError, ValueError):
             continue
-        item = {"traceId": trace_id, "name": name, "value": number, "dataType": "NUMERIC"}
+        item = {"name": name, "value": number}
         if name == "user_vote" and feedback.get("comment"):
             item["comment"] = str(feedback.get("comment"))[:500]
         events.append(item)
@@ -285,88 +276,34 @@ def _chunk_output(rows) -> list:
             "page": row.get("page"),
             "section": row.get("section") or "",
             "doc_role": row.get("doc_role") or "main",
+            "chunk_index": row.get("chunk_index"),
             "rerank_score": row.get("rerank_score"),
-            "text": (row.get("text") or "")[:240],
+            "text": row.get("text") or "",
         })
     return compact
 
 
-def _string(key: str, value) -> dict:
-    return {"key": key, "value": {"stringValue": str(value)}}
-
-
-def _trace_tags(payload: dict) -> list:
-    """Day tag is how a user filters one calendar day in the Langfuse trace list."""
-    tags = ["medical-rag"]
-    day = payload.get("session_day") or ""
-    if day:
-        tags.append(f"day:{day}")
-    return tags
-
-
-def _tags(values: list) -> dict:
-    return {
-        "key": "langfuse.trace.tags",
-        "value": {"arrayValue": {"values": [{"stringValue": item} for item in values]}},
-    }
-
-
-def _send_later(spans: list, scores: list) -> None:
-    threading.Thread(target=_deliver, args=(spans, scores), daemon=True, name="langfuse").start()
-
-
-def _deliver(spans: list, scores: list) -> str:
-    error = _post_otel(spans) if spans else ""
-    if error:
-        return error
-    problems = []
-    for score in scores:
-        failed = _post_score(score)
-        if failed:
-            problems.append(failed)
-    return "; ".join(problems)
-
-
-def _post_otel(body: dict) -> str:
-    if not body:
-        return ""
-    return _post_json("/api/public/otel/v1/traces", body, otel=True)
-
-
-def _post_score(score: dict) -> str:
-    return _post_json("/api/public/scores", score, otel=True)
-
-
-def _post_json(path: str, body: dict, otel: bool) -> str:
-    host = (_host() or "https://cloud.langfuse.com").rstrip("/")
-    # Project keys from the Langfuse dialog are a public/secret pair. The API
-    # accepts that pair as Basic auth. The public key is not the project id.
-    headers = {
-        "Authorization": _basic_auth(),
-        "x-langfuse-public-key": _public_key(),
-        "Content-Type": "application/json",
-    }
-    if otel:
-        headers["x-langfuse-ingestion-version"] = "4"
-    request = urllib.request.Request(
-        f"{host}{path}",
-        data=json.dumps(body).encode("utf-8"),
-        headers=headers,
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=20) as response:
-            response.read()
-        return ""
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", "replace")[:240]
-        message = f"HTTP {exc.code} {detail}".strip()
-        print(f"WARNING: Langfuse did not accept the trace ({message}).")
-        return message
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        message = str(exc)
-        print(f"WARNING: Langfuse did not accept the trace ({message}).")
-        return message
+def _client():
+    global _CLIENT
+    if not enabled():
+        return None
+    with _CLIENT_LOCK:
+        if _CLIENT is not None:
+            return _CLIENT
+        try:
+            from langfuse import Langfuse
+        except ImportError:
+            print("WARNING: langfuse is not installed, so this chat stayed off Langfuse.")
+            return None
+        kwargs = {
+            "public_key": _public_key(),
+            "secret_key": _secret_key(),
+        }
+        host = _host()
+        if host:
+            kwargs["base_url"] = host
+        _CLIENT = Langfuse(**kwargs)
+        return _CLIENT
 
 
 def _secret_key() -> str:
@@ -374,41 +311,8 @@ def _secret_key() -> str:
 
 
 def _public_key() -> str:
-    return (os.getenv("LANGFUSE_PUBLIC_KEY") or "").strip()
-
-
-def _project_id() -> str:
-    return _public_key()
-
-
-def _basic_auth() -> str:
-    token = base64.b64encode(f"{_public_key()}:{_secret_key()}".encode("utf-8")).decode("ascii")
-    return f"Basic {token}"
+    return (os.getenv("LANGFUSE_PUBLIC_KEY") or os.getenv("LANGFUSE_PROJECT_ID") or "").strip()
 
 
 def _host() -> str:
     return (os.getenv("LANGFUSE_HOST") or os.getenv("LANGFUSE_BASE_URL") or "").strip()
-
-
-def _nano(moment: datetime) -> str:
-    return str(int(moment.timestamp() * 1_000_000_000))
-
-
-def _ended_at(payload: dict) -> datetime:
-    mtime = payload.get("_mtime")
-    if isinstance(mtime, (int, float)) and mtime > 0:
-        return datetime.fromtimestamp(mtime, tz=timezone.utc)
-    day = payload.get("session_day") or ""
-    try:
-        return datetime.fromisoformat(day).replace(tzinfo=timezone.utc) + timedelta(hours=12)
-    except ValueError:
-        return datetime.now(timezone.utc)
-
-
-def _parse_time(value):
-    if not value or not isinstance(value, str):
-        return None
-    try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return None

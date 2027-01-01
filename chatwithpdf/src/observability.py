@@ -87,7 +87,10 @@ def metric_names(used_retrieval: bool, has_reference: bool, reason: str = "") ->
     Context precision and recall need a written reference, so they stay offline.
     """
     if reason == "retrieval":
-        return ["context_relevance"] if used_retrieval else []
+        names = ["faithfulness", "answer_relevancy"]
+        if used_retrieval:
+            names.append("context_relevance")
+        return names
     names = ["faithfulness", "answer_relevancy"]
     if used_retrieval:
         names.append("context_relevance")
@@ -126,6 +129,7 @@ class TraceSession:
         self.input_refused = False
         self.quote_checks = []
         self.answer = ""
+        self.citations = []
         self.error = ""
         self.reference_pages = []
         self.graph = []
@@ -174,12 +178,14 @@ class TraceSession:
             "input_refused": self.input_refused,
             "quote_checks": self.quote_checks,
             "answer": self.answer,
+            "citations": list(self.citations or []),
             "error": self.error,
             "reference_pages": list(self.reference_pages or []),
             "retrieval_at_k": page_retrieval_at_k(self.retrieved, self.reference_pages),
             "graph": list(self.graph),
             "graph_runtime": self.graph_runtime,
             "langfuse": self.langfuse,
+            "span_log": list(self.span_log),
             "feedback": None,
             "judge": None,
         }
@@ -305,6 +311,12 @@ def record_answer(answer: str):
     session = _current.get()
     if session is not None:
         session.answer = answer or ""
+
+
+def record_citations(citations) -> None:
+    session = _current.get()
+    if session is not None:
+        session.citations = list(citations or [])
 
 
 def snapshot_chunks(documents) -> tuple[list[dict], int]:
@@ -800,6 +812,7 @@ def save_trace(session: TraceSession) -> dict:
             _write(path, payload)
             _link_session(payload)
             _mirror_turn(payload)
+            _mirror_chat_log(payload)
             export_chat(session, payload)
     except Exception as exc:
         print(f"WARNING: trace {session.id} was not saved ({exc}).")
@@ -823,6 +836,7 @@ def update_trace(trace_id: str, **fields) -> dict:
         _write(path, payload)
         _link_session(payload)
         _mirror_turn(payload)
+        _mirror_chat_log(payload)
         return payload
 
 
@@ -918,6 +932,14 @@ def _mirror_turn(payload: dict):
         upsert_turn(payload)
     except Exception as exc:
         print(f"WARNING: trace {payload.get('trace_id')} was not copied to Postgres ({exc}).")
+
+
+def _mirror_chat_log(payload: dict):
+    try:
+        from trace_db import upsert_chat_log
+        upsert_chat_log(payload)
+    except Exception as exc:
+        print(f"WARNING: chat log {payload.get('trace_id')} was not copied to Postgres ({exc}).")
 
 
 def _pdf_key(pdf_url: str) -> str:
@@ -1039,8 +1061,8 @@ def delete_user_paper(user_id: str, pdf_url: str) -> dict:
     """Remove one paper and every chat session this user has for it.
 
     Trace files, the session index, the Redis or disk chat history, and the
-    Postgres chat_turns rows for those sessions are deleted. Another user's
-    copy of the same file is left in place.
+    Postgres chat_turns and chat_logs rows for those sessions are deleted.
+    Another user's copy of the same file is left in place.
     """
     user_id = normalize_user_id(user_id)
     if not user_id:

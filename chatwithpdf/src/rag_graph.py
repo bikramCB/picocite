@@ -2,8 +2,8 @@
 
 The graph is refuse, then route, then answer. Those nodes call the same
 helpers the chat path already used. The JSON trace remains what SSH prints.
-Langfuse receives a copy from observability when LANGFUSE_PUBLIC_KEY and
-LANGFUSE_SECRET_KEY are set. LangSmith tracing stays off.
+Langfuse receives a nested copy from observability when LANGFUSE_PUBLIC_KEY
+and LANGFUSE_SECRET_KEY are set.
 """
 import os
 import time
@@ -34,7 +34,6 @@ def graph_runtime() -> str:
 
 def run_chat_graph(bot, query: str, history, trace) -> dict:
     """Answer one question. LangGraph when it is installed, otherwise the same three steps."""
-    os.environ["LANGCHAIN_TRACING_V2"] = "false"
     compiled = _compile(bot)
     if compiled is None:
         trace.graph_runtime = "sequential"
@@ -174,7 +173,7 @@ def step_answer(bot, query: str, history, chosen_tool: str) -> dict:
         cited_chunk_indexes,
         print_result,
     )
-    from observability import record_answer, record_context, record_guardrail, stage
+    from observability import record_answer, record_citations, record_context, record_guardrail, stage
 
     started = time.perf_counter()
     trace = _trace()
@@ -233,6 +232,7 @@ def step_answer(bot, query: str, history, chosen_tool: str) -> dict:
             final_citation_list = [item for item in final_citation_list if item.get("chunk") in cited]
     print_result(final_answer, final_citation_list)
     record_answer(final_answer)
+    record_citations(final_citation_list)
     payload = {
         "answer": final_answer,
         "citations": final_citation_list,

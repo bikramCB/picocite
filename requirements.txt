@@ -32,9 +32,10 @@ redis>=5,<6
 # MedCPT reranker. Docling uses the same torch and transformers.
 # Ragas scoring is separate: pip install -r requirements-eval.txt
 # LangGraph runs each question as refuse -> route -> answer.
-# Langfuse receives a copy when LANGFUSE_PUBLIC_KEY and LANGFUSE_SECRET_KEY are set.
+# Langfuse receives nested chat traces when LANGFUSE_PUBLIC_KEY and LANGFUSE_SECRET_KEY are set.
 langgraph>=0.2.60,<1.1
-# Postgres copy of each chat turn. JSON traces still work if this is absent.
+langfuse>=3.0,<6
+# Postgres copy of chat metrics, chat logs, and ingest records. JSON traces still work if this is absent.
 psycopg[binary]>=3.2,<4
 torch>=2.2.2,<3
 transformers>=4.42,<6

@@ -1,12 +1,13 @@
-"""One Postgres row per question.
+"""Postgres copies of chat metrics, chat logs, and PDF ingest records.
 
-The JSON file stays the record written on the request path. This copy exists
-so a developer can query the same row while a session is still open. A database
-outage must not change the chat answer.
+The JSON file stays the record written on the request path. chat_turns holds
+the local metric copy. chat_logs holds the question, answer, and retrieved
+chunk text. A database outage must not change the chat answer.
 """
 import os
 
 _READY = False
+_LOG_READY = False
 
 _DDL = """
 CREATE TABLE IF NOT EXISTS chat_turns (
@@ -79,6 +80,48 @@ ON CONFLICT (trace_id) DO UPDATE SET
     updated_at = now()
 """
 
+
+_LOG_DDL = """
+CREATE TABLE IF NOT EXISTS chat_logs (
+    trace_id text PRIMARY KEY,
+    session_id text,
+    user_id text,
+    session_day text,
+    doc_id text,
+    pdf_url text,
+    query text,
+    rewritten text,
+    answer text,
+    route text,
+    retrieved jsonb,
+    citations jsonb,
+    created_at timestamptz DEFAULT now(),
+    updated_at timestamptz DEFAULT now()
+)
+"""
+
+_LOG_UPSERT = """
+INSERT INTO chat_logs (
+    trace_id, session_id, user_id, session_day, doc_id, pdf_url,
+    query, rewritten, answer, route, retrieved, citations, updated_at
+) VALUES (
+    %(trace_id)s, %(session_id)s, %(user_id)s, %(session_day)s, %(doc_id)s, %(pdf_url)s,
+    %(query)s, %(rewritten)s, %(answer)s, %(route)s, %(retrieved)s, %(citations)s, now()
+)
+ON CONFLICT (trace_id) DO UPDATE SET
+    session_id = COALESCE(EXCLUDED.session_id, chat_logs.session_id),
+    user_id = COALESCE(EXCLUDED.user_id, chat_logs.user_id),
+    session_day = COALESCE(EXCLUDED.session_day, chat_logs.session_day),
+    doc_id = COALESCE(EXCLUDED.doc_id, chat_logs.doc_id),
+    pdf_url = COALESCE(EXCLUDED.pdf_url, chat_logs.pdf_url),
+    query = COALESCE(EXCLUDED.query, chat_logs.query),
+    rewritten = COALESCE(EXCLUDED.rewritten, chat_logs.rewritten),
+    answer = COALESCE(EXCLUDED.answer, chat_logs.answer),
+    route = COALESCE(EXCLUDED.route, chat_logs.route),
+    retrieved = COALESCE(EXCLUDED.retrieved, chat_logs.retrieved),
+    citations = COALESCE(EXCLUDED.citations, chat_logs.citations),
+    updated_at = now()
+"""
 
 _INGEST_READY = False
 
@@ -186,7 +229,7 @@ def upsert_ingest(payload: dict) -> None:
 
 
 def delete_user_turns(user_id: str, pdf_url: str, doc_id: str = "", session_ids: list | None = None) -> int:
-    """Delete this user's chat rows for one paper. A missing database returns 0."""
+    """Delete this user's chat metric and chat log rows for one paper. A missing database returns 0."""
     url = (os.getenv("TRACE_DATABASE_URL") or "").strip()
     user_id = (user_id or "").strip()
     if not url or not user_id:
@@ -197,21 +240,25 @@ def delete_user_turns(user_id: str, pdf_url: str, doc_id: str = "", session_ids:
         print("WARNING: psycopg is not installed, so chat rows were not deleted from Postgres.")
         return 0
     ids = [item for item in (session_ids or []) if item]
+    where = """
+        user_id = %s
+        AND (
+            pdf_url = %s
+            OR (%s <> '' AND doc_id = %s)
+            OR session_id = ANY(%s)
+        )
+    """
+    args = (user_id, pdf_url or "", doc_id or "", doc_id or "", ids)
     try:
         with psycopg.connect(url, connect_timeout=3) as conn:
-            cursor = conn.execute(
-                """
-                DELETE FROM chat_turns
-                WHERE user_id = %s
-                  AND (
-                    pdf_url = %s
-                    OR (%s <> '' AND doc_id = %s)
-                    OR session_id = ANY(%s)
-                  )
-                """,
-                (user_id, pdf_url or "", doc_id or "", doc_id or "", ids),
-            )
-            return int(cursor.rowcount or 0)
+            turns = conn.execute(f"DELETE FROM chat_turns WHERE {where}", args)
+            logs = 0
+            try:
+                deleted_logs = conn.execute(f"DELETE FROM chat_logs WHERE {where}", args)
+                logs = int(deleted_logs.rowcount or 0)
+            except Exception:
+                logs = 0
+            return int(turns.rowcount or 0) + logs
     except Exception as exc:
         print(f"WARNING: chat rows for {user_id} were not deleted ({exc}).")
         return 0
@@ -276,3 +323,53 @@ def upsert_turn(payload: dict) -> None:
             conn.execute("CREATE INDEX IF NOT EXISTS chat_turns_doc_id ON chat_turns (doc_id)")
             _READY = True
         conn.execute(_UPSERT, row)
+
+
+def upsert_chat_log(payload: dict) -> None:
+    """One row per answer: the question, the answer, and the retrieved chunk text."""
+    url = (os.getenv("TRACE_DATABASE_URL") or "").strip()
+    if not url or not payload.get("trace_id"):
+        return
+    try:
+        import psycopg
+        from psycopg.types.json import Json
+    except ImportError:
+        print("WARNING: psycopg is not installed, so this chat log stayed in the JSON file.")
+        return
+    retrieved = []
+    for row in payload.get("retrieved") or payload.get("context") or []:
+        if not isinstance(row, dict):
+            continue
+        retrieved.append({
+            "rank": row.get("rank"),
+            "page": row.get("page"),
+            "section": row.get("section") or "",
+            "doc_role": row.get("doc_role") or "main",
+            "chunk_index": row.get("chunk_index"),
+            "rerank_score": row.get("rerank_score"),
+            "text": row.get("text") or "",
+        })
+    citations = payload.get("citations") if isinstance(payload.get("citations"), list) else []
+    row = {
+        "trace_id": payload.get("trace_id"),
+        "session_id": payload.get("session_id") or None,
+        "user_id": payload.get("user_id") or None,
+        "session_day": payload.get("session_day") or None,
+        "doc_id": payload.get("doc_id") or None,
+        "pdf_url": payload.get("pdf_url") or None,
+        "query": payload.get("query") or None,
+        "rewritten": payload.get("rewritten") or None,
+        "answer": payload.get("answer") or None,
+        "route": payload.get("route") or None,
+        "retrieved": Json(retrieved),
+        "citations": Json(citations),
+    }
+    global _LOG_READY
+    with psycopg.connect(url, connect_timeout=3) as conn:
+        if not _LOG_READY:
+            conn.execute(_LOG_DDL)
+            conn.execute("CREATE INDEX IF NOT EXISTS chat_logs_user_id ON chat_logs (user_id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS chat_logs_session_id ON chat_logs (session_id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS chat_logs_doc_id ON chat_logs (doc_id)")
+            _LOG_READY = True
+        conn.execute(_LOG_UPSERT, row)
